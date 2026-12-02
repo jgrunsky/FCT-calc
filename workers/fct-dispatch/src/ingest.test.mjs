@@ -9,27 +9,51 @@ import {
   normalizeIngestJson,
   latestPayloadFromRows
 } from './ingest.js';
-import { WORKER_FIELDS, DISPATCH_SHEET, aoaToWorkerRows } from './xlsx-rows.js';
+import {
+  WORKER_FIELDS,
+  DISPATCH_SHEET,
+  aoaToWorkerRows,
+  xlsxBytesToRows,
+  sheetNameSpan,
+  selectSheetNames,
+  addDaysISO,
+  pacificTodayISO,
+  isoToExcelSerial,
+  ROW_WINDOW_DAYS,
+  isHeaderRow,
+  rowDateBanner
+} from './xlsx-rows.js';
+import { commitIngest, rowsBeforeWindow, KV_LATEST } from './ingest.js';
 
 const INGEST_KEY = 'test-ingest-key-not-for-prod';
+const READ_KEY = 'test-read-key-not-for-prod';
 const ORIGIN = 'https://fct-dispatch.jamesgrunsky.workers.dev';
+const TODAY = pacificTodayISO(new Date());
+const RECENT_ISO = addDaysISO(TODAY, -1);
+const RECENT_SERIAL = isoToExcelSerial(RECENT_ISO);
 
 function mockEnv(){
   const store = new Map();
   return {
     INGEST_KEY,
+    READ_KEY,
     DISPATCH: {
       get: async (k) => (store.has(k) ? store.get(k) : null),
-      put: async (k, v) => { store.set(k, v); }
+      put: async (k, v) => { store.set(k, v); },
+      delete: async (k) => { store.delete(k); }
     },
     _store: store
   };
 }
 
+function blankNine(origin){
+  return ['', '', '', origin, '', '', '', '', ''];
+}
+
 function buildDispatchXlsx(){
   const aoa = [
     ['Time', 'PO / Rel #', 'Driver', 'Grower / Origin', 'FB #', 'Commodity', 'Truck', 'Status', 'Extra'],
-    ['', '', '', 46023, '', '', '', '', ''],
+    blankNine(RECENT_SERIAL),
     ['', '', '', 'D.P. LATHROP', '', '', '', '', ''],
     ['9am', '75811-49', 'SAL', 'PNG', '192563', 'Barley-1850', '64/65', 'DELIVERED', ''],
     ['0.25', '75575-106', 'RAFA', 'PNG', '192886', 'Fava Beans-1623', '49/50', 'DELIVERED', '346-14']
@@ -43,7 +67,11 @@ function buildDispatchXlsx(){
 }
 
 async function call(env, path, opts){
-  const res = await worker.fetch(new Request(ORIGIN + path, opts || { method: 'GET' }), env);
+  const options = Object.assign({ method: 'GET' }, opts || {});
+  if(options.method === 'GET' && (path === '/latest' || path.indexOf('/latest?') === 0)){
+    options.headers = Object.assign({ 'X-FCT-Read-Key': READ_KEY }, options.headers || {});
+  }
+  const res = await worker.fetch(new Request(ORIGIN + path, options), env);
   const text = await res.text();
   let json = null;
   try { json = JSON.parse(text); } catch(_){}
@@ -111,7 +139,7 @@ async function call(env, path, opts){
   assert.equal(n.sheet, '2026');
   assert.ok(n.rows.length >= 4);
   assert.equal(n.rows[0].time, 'Time');
-  assert.equal(n.rows[1].origin, '46023');
+  assert.equal(n.rows[1].origin, String(RECENT_SERIAL));
   assert.equal(n.rows[2].origin, 'D.P. LATHROP');
   assert.equal(n.rows[3].driver, 'SAL');
   assert.equal(n.rows[3].fb, '192563');
@@ -179,7 +207,7 @@ async function call(env, path, opts){
   const latest = await call(env, '/latest');
   assert.equal(latest.status, 200);
   assert.equal(latest.json.rows[3].po, '75811-49');
-  assert.equal(latest.json.rows[1].origin, '46023');
+  assert.equal(latest.json.rows[1].origin, String(RECENT_SERIAL));
 }
 
 {
@@ -263,6 +291,143 @@ async function call(env, path, opts){
   });
   assert.equal(notXlsx.status, 400);
   assert.equal(notXlsx.json.error, 'bad_xlsx');
+}
+
+{
+  const env = mockEnv();
+  const denied = await worker.fetch(new Request(ORIGIN + '/latest'), env);
+  assert.equal(denied.status, 401);
+}
+
+{
+  assert.equal(ROW_WINDOW_DAYS, 60);
+  const today = TODAY;
+  const start = addDaysISO(today, -ROW_WINDOW_DAYS);
+  assert.equal(sheetNameSpan('2026', today), null);
+  assert.equal(sheetNameSpan('Other', today), null);
+  const week = sheetNameSpan('Week of ' + addDaysISO(today, -14), today);
+  assert.ok(week && week.start <= addDaysISO(today, -14) && week.end >= addDaysISO(today, -14));
+  const old = sheetNameSpan('Week of ' + addDaysISO(today, -200), today);
+  assert.ok(old && old.end < start);
+  const picked = selectSheetNames(
+    ['Week of ' + addDaysISO(today, -200), '2026', 'Week of ' + addDaysISO(today, -7), 'Dec 15'],
+    start,
+    today
+  );
+  assert.ok(picked.parsed.indexOf('Week of ' + addDaysISO(today, -7)) >= 0);
+  assert.ok(picked.skipped.indexOf('Week of ' + addDaysISO(today, -200)) >= 0);
+  assert.ok(picked.skipped.indexOf('2026') >= 0);
+}
+
+{
+  const oldISO = addDaysISO(TODAY, -200);
+  const futureISO = addDaysISO(TODAY, 5);
+  const oldName = 'Week of ' + oldISO;
+  const recentName = 'Week of ' + RECENT_ISO;
+  const futureName = 'Week of ' + futureISO;
+  const wb = XLSX.utils.book_new();
+  const header = ['Time', 'PO / Rel #', 'Driver', 'Grower / Origin', 'FB #', 'Commodity', 'Truck', 'Status', 'Extra'];
+  function daySheet(iso, po){
+    return [
+      header,
+      blankNine(isoToExcelSerial(iso)),
+      ['', '', '', 'D.P. LATHROP', '', '', '', '', ''],
+      ['9am', po, 'SAL', 'PNG', '192563', 'Fish & Chips', '64/65', 'DELIVERED', '']
+    ];
+  }
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(daySheet(oldISO, 'OLD-SHEET')), oldName);
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['notes']]), 'Notes');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(daySheet(RECENT_ISO, 'NEW-SHEET')), recentName);
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(daySheet(futureISO, 'FUTURE-SHEET')), futureName);
+  const buf = Buffer.from(XLSX.write(wb, { type: 'buffer', bookType: 'xlsx', bookSST: true }));
+  const parsed = xlsxBytesToRows(buf);
+  assert.ok(parsed.stats.sheetsSkipped.indexOf(oldName) >= 0);
+  assert.ok(parsed.stats.sheetsSkipped.indexOf('Notes') >= 0);
+  assert.ok(parsed.stats.sheetsParsed.indexOf(recentName) >= 0);
+  assert.ok(parsed.stats.sheetsParsed.indexOf(futureName) >= 0);
+  assert.ok(parsed.stats.skippedBytes > 0);
+  const streamed = parsed.stats.streamed.join(' ');
+  assert.equal(streamed.indexOf('sheet1.xml') >= 0, false);
+  const pos = parsed.rows.map(r => r.po);
+  assert.equal(pos.indexOf('OLD-SHEET'), -1);
+  assert.ok(pos.indexOf('NEW-SHEET') >= 0);
+  assert.ok(pos.indexOf('FUTURE-SHEET') >= 0);
+  assert.equal(parsed.rows.find(r => r.po === 'NEW-SHEET').commodity, 'Fish & Chips');
+  assert.ok(parsed.stats.maxChunk < 512 * 1024);
+}
+
+{
+  const env = mockEnv();
+  const oldISO = addDaysISO(TODAY, -200);
+  const oldSerial = String(isoToExcelSerial(oldISO));
+  const seeded = await call(env, '/ingest', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-FCT-Key': INGEST_KEY },
+    body: JSON.stringify({ rows: [
+      { time: 'Time', po: 'PO / Rel #', driver: 'Driver', origin: 'Grower / Origin', fb: '', commodity: '', truck: '', status: '', extra: '' },
+      { time: '', po: '', driver: '', origin: oldSerial, fb: '', commodity: '', truck: '', status: '', extra: '' },
+      { time: '6am', po: 'OLD-KV', driver: 'HUGO', origin: 'PNG', fb: '1', commodity: 'Corn', truck: '1', status: 'DELIVERED', extra: '' }
+    ] })
+  });
+  assert.equal(seeded.status, 200, seeded.text);
+  const xlsx = buildDispatchXlsx();
+  const posted = await call(env, '/ingest', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'X-FCT-Key': INGEST_KEY
+    },
+    body: xlsx
+  });
+  assert.equal(posted.status, 200, posted.text);
+  const latest = await call(env, '/latest');
+  assert.equal(latest.status, 200, latest.text);
+  assert.equal(latest.json.rowCount, latest.json.rows.length);
+  assert.equal(Object.keys(latest.json).join(','), 'rows,ingestedAt,rowCount');
+  const pos = latest.json.rows.map(r => r.po);
+  assert.ok(pos.indexOf('OLD-KV') >= 0, 'older KV rows stay on /latest');
+  assert.ok(pos.indexOf('75811-49') >= 0);
+  assert.ok(pos.indexOf('OLD-KV') < pos.indexOf('75811-49'));
+  assert.equal(latest.json.rows.filter(isHeaderRow).length, 1);
+  const again = await call(env, '/ingest', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'X-FCT-Key': INGEST_KEY
+    },
+    body: xlsx
+  });
+  assert.equal(again.status, 200, again.text);
+  const latest2 = await call(env, '/latest');
+  assert.equal(latest2.json.rows.filter(r => r.po === 'OLD-KV').length, 1);
+  assert.equal(latest2.json.rowCount, latest.json.rowCount);
+}
+
+{
+  const env = mockEnv();
+  const dayA = addDaysISO(TODAY, -10);
+  const dayB = addDaysISO(TODAY, -1);
+  const header = { time: 'Time', po: 'PO / Rel #', driver: 'Driver', origin: 'Grower / Origin', fb: '', commodity: '', truck: '', status: '', extra: '' };
+  const banner = iso => ({ time: '', po: '', driver: '', origin: String(isoToExcelSerial(iso)), fb: '', commodity: '', truck: '', status: '', extra: '' });
+  const load = (po, time) => ({ time: time, po: po, driver: 'SAL', origin: 'PNG', fb: '1', commodity: 'Corn', truck: '1', status: 'DELIVERED', extra: '' });
+  await commitIngest(env, {
+    kind: 'rows', source: 'xlsx', windowStart: dayA, stats: {},
+    rows: [header, banner(dayA), load('KEEP-A', '6am'), banner(dayB), load('DROP-B', '7am')]
+  });
+  await commitIngest(env, {
+    kind: 'rows', source: 'xlsx', windowStart: dayB, stats: {},
+    rows: [header, banner(dayB), load('NEW-B', '8am')]
+  });
+  const latest = JSON.parse(env._store.get(KV_LATEST));
+  const pos = latest.rows.map(r => r.po);
+  assert.ok(pos.indexOf('KEEP-A') >= 0);
+  assert.ok(pos.indexOf('NEW-B') >= 0);
+  assert.equal(pos.indexOf('DROP-B'), -1);
+  assert.equal(rowDateBanner(latest.rows.find(r => r.origin === String(isoToExcelSerial(dayA)))), dayA);
+  assert.equal(latest.rowCount, latest.rows.length);
+  const aged = rowsBeforeWindow(latest.rows, dayB);
+  assert.ok(aged.some(r => r.po === 'KEEP-A'));
+  assert.equal(aged.some(r => r.po === 'NEW-B'), false);
 }
 
 console.log('ingest.test.mjs ok');

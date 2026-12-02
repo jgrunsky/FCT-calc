@@ -31,7 +31,7 @@ import {
   KV_LATEST,
   ingestKeyOk,
   readIngestRequest,
-  latestPayloadFromRows
+  commitIngest
 } from './ingest.js';
 
 function corsHeaders(){
@@ -78,17 +78,38 @@ export default {
       if(!ingestKeyOk(request, env)){
         return json({ error: 'unauthorized' }, 401);
       }
+      const t0 = Date.now();
       const parsed = await readIngestRequest(request);
       if(parsed.kind === 'bad'){
         return json({ error: parsed.error || 'bad_json' }, 400);
       }
-      const payload = latestPayloadFromRows(parsed.rows);
-      await env.DISPATCH.put(KV_LATEST, JSON.stringify(payload));
-      return json({
-        ok: true,
-        rowCount: payload.rowCount,
-        ingestedAt: payload.ingestedAt
-      });
+      try {
+        const stored = await commitIngest(env, parsed);
+        console.log(JSON.stringify({
+          message: 'ingest ok',
+          source: parsed.source || '',
+          rowCount: stored.rowCount,
+          freshRows: stored.freshRows,
+          archiveRows: stored.archiveRows,
+          sheetsParsed: stored.sheetsParsed,
+          sheetsSkipped: stored.sheetsSkipped,
+          rowsScanned: stored.rowsScanned,
+          maxChunk: stored.maxChunk,
+          ms: Date.now() - t0
+        }));
+        return json({
+          ok: true,
+          rowCount: stored.rowCount,
+          ingestedAt: stored.ingestedAt
+        });
+      } catch(err){
+        console.error(JSON.stringify({
+          message: 'ingest failed',
+          error: err && err.message ? err.message : 'error',
+          ms: Date.now() - t0
+        }));
+        return json({ error: 'ingest_failed' }, 500);
+      }
     }
 
     if(url.pathname === '/latest' && request.method === 'GET'){

@@ -76,11 +76,33 @@ leave Worker offline. The header version is the cache-bust token.
    also `fileContent` or `body` holding that envelope or the base64 string
 3. Raw xlsx bytes (PK zip magic), any Content-Type
 
-xlsx is read with SheetJS the same way the calc import path does. Sheet
-`2026` of `2026 FCT Dispatch Log.xlsx` (else the first sheet) becomes the
-row objects above, including date banners and blank spacers.
+xlsx is not read with SheetJS. The worker streams the zip (fflate) and
+inflates only the sheets the calc needs, plus `xl/sharedStrings.xml` for
+the cells those sheets reference. Other tabs are skipped from the central
+directory and never decompressed. There is no `[limits] cpu_ms`; the
+account is Workers Paid (default 30s). The 1102s were the 128 MB isolate
+filling up on a full-workbook parse.
 
-Invalid JSON still returns HTTP 400 `{"error":"bad_json"}`.
+`ROW_WINDOW_DAYS` is **60** (Pacific date, inclusive), plus any future-dated
+rows. That covers month-to-date (≤31 days), week-to-date, the 14-day
+calibration push, and tomorrow's preloads, with room for late edits.
+Sheet tabs whose names are entirely older than the window (`Week of
+2026-01-05`, `Jan 6`, `Week 2`, …) are not opened. A workbook that is
+still one `2026` sheet (or the first sheet, if nothing is date-named) is
+row-filtered the same way.
+
+Rows older than the window stay in KV. The day picker and the seasonal
+year-to-date mix walk every date in `/latest`, so dropping them would
+shrink history. The first ingest after this deploy splits the previous
+`latest` snapshot once. Later ingests only re-read the small in-window
+blob and append days that age out; the archive JSON is not parsed again.
+Edits inside the window replace that slice. Edits on days older than 60
+days stay as last stored. An empty KV (no prior snapshot) returns the
+window only.
+
+`/latest` is still `{ rows, ingestedAt, rowCount }` with the same nine
+fields, banners and blanks included. Invalid JSON is still HTTP 400
+`{"error":"bad_json"}`.
 
 ## Tests
 

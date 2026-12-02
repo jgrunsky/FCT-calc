@@ -8,9 +8,21 @@
  *
  * Never log or return the ingest key.
  */
-import { xlsxBytesToRows, DEFAULT_XLSX_NAME } from './xlsx-rows.js';
+import {
+  xlsxBytesToRows,
+  DEFAULT_XLSX_NAME,
+  isHeaderRow,
+  rowDateBanner
+} from './xlsx-rows.js';
 
 export const KV_LATEST = 'latest';
+/* Older-than-window rows, kept as a JSON array string so the next ingest
+   does not JSON.parse or re-stringify the whole history. */
+export const KV_ARCHIVE = 'ingest-archive';
+export const KV_META = 'ingest-meta';
+/* Previous in-window rows only (small). The next day's window slides
+   forward and graduates the day that aged out of this blob. */
+export const KV_WINDOW = 'ingest-window';
 
 export function ingestKeyOk(request, env){
   const key = request.headers.get('X-FCT-Key');
@@ -84,8 +96,67 @@ export function rowsFromXlsxBytes(bytes, fileName){
     source: 'xlsx',
     rows: parsed.rows,
     fileName: fileName || parsed.fileName,
-    sheet: parsed.sheetName
+    sheet: parsed.sheetName,
+    windowStart: parsed.windowStart,
+    stats: parsed.stats
   };
+}
+
+/* Rows whose banner date is strictly before windowStart. Header and
+   not-yet-dated preamble stay out so the fresh parse can own them. */
+export function rowsBeforeWindow(rows, windowStart){
+  const aged = [];
+  let cur = '';
+  const list = Array.isArray(rows) ? rows : [];
+  for(let i = 0; i < list.length; i++){
+    const row = list[i];
+    if(isHeaderRow(row)) continue;
+    const banner = rowDateBanner(row);
+    if(banner) cur = banner;
+    if(cur && cur < windowStart) aged.push(row);
+  }
+  return aged;
+}
+
+function concatJsonArrays(parts){
+  const bodies = [];
+  for(let i = 0; i < parts.length; i++){
+    const p = parts[i];
+    if(!p || p === '[]') continue;
+    bodies.push(p.charAt(0) === '[' ? p.slice(1, -1) : p);
+  }
+  if(!bodies.length) return '[]';
+  return '[' + bodies.join(',') + ']';
+}
+
+function splitHeader(rows){
+  if(rows.length && isHeaderRow(rows[0])) return { header: rows[0], rest: rows.slice(1) };
+  return { header: null, rest: rows };
+}
+
+export function latestBody(archiveJson, archiveCount, freshRows, ingestedAt){
+  const fresh = Array.isArray(freshRows) ? freshRows : [];
+  if(!archiveCount){
+    const payload = {
+      rows: fresh,
+      ingestedAt: ingestedAt,
+      rowCount: fresh.length
+    };
+    return { body: JSON.stringify(payload), rowCount: payload.rowCount };
+  }
+  const split = splitHeader(fresh);
+  const parts = [];
+  if(split.header) parts.push(JSON.stringify([split.header]));
+  parts.push(archiveJson || '[]');
+  if(split.rest.length) parts.push(JSON.stringify(split.rest));
+  const rowsJson = concatJsonArrays(parts);
+  const rowCount = (split.header ? 1 : 0) + archiveCount + split.rest.length;
+  const body = '{"rows":' + rowsJson + ',"ingestedAt":' + JSON.stringify(ingestedAt) + ',"rowCount":' + rowCount + '}';
+  return { body: body, rowCount: rowCount };
+}
+
+async function kvDel(kv, key){
+  if(kv && typeof kv.delete === 'function') await kv.delete(key);
 }
 
 export function normalizeIngestJson(body){
@@ -164,5 +235,87 @@ export function latestPayloadFromRows(rows){
     rows: list,
     ingestedAt: new Date().toISOString(),
     rowCount: list.length
+  };
+}
+
+/* xlsx ingest keeps rows older than the parse window from the previous
+   snapshot. JSON ingest (Office Script) still replaces the snapshot. */
+export async function commitIngest(env, parsed){
+  const ingestedAt = new Date().toISOString();
+  const kv = env && env.DISPATCH;
+  if(!kv) throw new Error('no_kv');
+  if(!parsed || parsed.source !== 'xlsx'){
+    const payload = latestPayloadFromRows(parsed && parsed.rows);
+    payload.ingestedAt = ingestedAt;
+    await kv.put(KV_LATEST, JSON.stringify(payload));
+    await kvDel(kv, KV_ARCHIVE);
+    await kvDel(kv, KV_META);
+    await kvDel(kv, KV_WINDOW);
+    return {
+      ingestedAt: payload.ingestedAt,
+      rowCount: payload.rowCount,
+      freshRows: payload.rowCount,
+      archiveRows: 0,
+      sheetsParsed: 0,
+      sheetsSkipped: 0,
+      rowsScanned: 0,
+      maxChunk: 0
+    };
+  }
+  const fresh = Array.isArray(parsed.rows) ? parsed.rows : [];
+  const windowStart = parsed.windowStart || '';
+  const stats = parsed.stats || {};
+  let archiveJson = '[]';
+  let archiveCount = 0;
+  const metaRaw = await kv.get(KV_META);
+  if(metaRaw){
+    let meta = {};
+    try { meta = JSON.parse(metaRaw) || {}; } catch(_){ meta = {}; }
+    archiveCount = Number(meta.archiveCount) || 0;
+    archiveJson = (await kv.get(KV_ARCHIVE)) || '[]';
+    const through = meta.archiveThrough || '';
+    if(through && windowStart && through < windowStart){
+      const windowRaw = await kv.get(KV_WINDOW);
+      if(windowRaw){
+        let prevWindow = [];
+        try { prevWindow = JSON.parse(windowRaw) || []; } catch(_){ prevWindow = []; }
+        const aged = rowsBeforeWindow(prevWindow, windowStart);
+        if(aged.length){
+          archiveJson = concatJsonArrays([archiveJson, JSON.stringify(aged)]);
+          archiveCount += aged.length;
+        }
+      }
+    }
+  } else {
+    const prevRaw = await kv.get(KV_LATEST);
+    if(prevRaw){
+      let prevRows = [];
+      try {
+        const prev = JSON.parse(prevRaw);
+        prevRows = prev && Array.isArray(prev.rows) ? prev.rows : [];
+      } catch(_){ prevRows = []; }
+      const aged = rowsBeforeWindow(prevRows, windowStart);
+      archiveJson = JSON.stringify(aged);
+      archiveCount = aged.length;
+    }
+  }
+  const built = latestBody(archiveJson, archiveCount, fresh, ingestedAt);
+  const windowJson = JSON.stringify(fresh);
+  await kv.put(KV_ARCHIVE, archiveCount ? archiveJson : '[]');
+  await kv.put(KV_WINDOW, windowJson);
+  await kv.put(KV_LATEST, built.body);
+  await kv.put(KV_META, JSON.stringify({
+    archiveThrough: windowStart,
+    archiveCount: archiveCount
+  }));
+  return {
+    ingestedAt: ingestedAt,
+    rowCount: built.rowCount,
+    freshRows: fresh.length,
+    archiveRows: archiveCount,
+    sheetsParsed: stats.sheetsParsed ? stats.sheetsParsed.length : 0,
+    sheetsSkipped: stats.sheetsSkipped ? stats.sheetsSkipped.length : 0,
+    rowsScanned: stats.rowsScanned || 0,
+    maxChunk: stats.maxChunk || 0
   };
 }

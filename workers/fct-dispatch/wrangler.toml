@@ -4,6 +4,23 @@ compatibility_date = "2026-08-26"
 workers_dev = true
 compatibility_flags = ["nodejs_compat"]
 
+# No [limits] cpu_ms. This account is Workers Paid, so the default 30s CPU
+# budget applies. Ingest 1102s were the 128 MB isolate cap (the old parser
+# held every sheet), not a lowered CPU limit. Do not raise cpu_ms to paper
+# over a full-workbook parse.
+
+# Hourly ingest. Sample every request so the next 1102 has a log line.
+# https://developers.cloudflare.com/workers/observability/logs/workers-logs/
+[observability]
+enabled = true
+head_sampling_rate = 1
+
+# Top-level observability.enabled turns on logs only.
+# https://developers.cloudflare.com/workers/observability/traces/
+[observability.traces]
+enabled = true
+head_sampling_rate = 1
+
 # Existing DISPATCH KV namespace (already bound on the live worker).
 [[kv_namespaces]]
 binding = "DISPATCH"
