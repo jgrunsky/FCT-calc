@@ -3,10 +3,14 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node src/ingest.test.mjs",
+    "test": "node src/ingest.test.mjs && node src/bench.mjs",
+    "bench": "node --expose-gc src/bench.mjs",
     "deploy": "wrangler deploy"
   },
   "dependencies": {
-    "xlsx": "0.18.5"
+    "fflate": "^0.8.2"
+  },
+  "devDependencies": {
+    "xlsx": "^0.18.5"
   }
 }
